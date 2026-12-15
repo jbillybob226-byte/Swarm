@@ -1,0 +1,89 @@
+{
+  "maxConcurrent": 3,
+  "timeoutSeconds": 240,
+  "cooldownSeconds": 90,
+  "routes": {
+    "coordinator": [
+      {
+        "model": "openai/gpt-6.2-sol#medium",
+        "entitlement": "chatgpt"
+      },
+      {
+        "model": "antigravity/gemini-4-hydrogen-medium",
+        "entitlement": "antigravity"
+      }
+    ],
+    "backend": [
+      {
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "entitlement": "confirmed-free"
+      },
+      {
+        "model": "antigravity/gemini-4-hydrogen-medium",
+        "entitlement": "antigravity"
+      },
+      {
+        "model": "openai/gpt-6.2-sol#medium",
+        "entitlement": "chatgpt"
+      }
+    ],
+    "frontend": [
+      {
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "entitlement": "confirmed-free"
+      },
+      {
+        "model": "antigravity/gemini-4-hydrogen-medium",
+        "entitlement": "antigravity"
+      },
+      {
+        "model": "openai/gpt-6.2-sol#medium",
+        "entitlement": "chatgpt"
+      }
+    ],
+    "test-engineer": [
+      {
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "entitlement": "confirmed-free"
+      },
+      {
+        "model": "antigravity/gemini-4-hydrogen-medium",
+        "entitlement": "antigravity"
+      },
+      {
+        "model": "openai/gpt-6.2-sol#medium",
+        "entitlement": "chatgpt"
+      }
+    ],
+    "debugger": [
+      {
+        "model": "openai/gpt-6.2-sol#medium",
+        "entitlement": "chatgpt"
+      },
+      {
+        "model": "antigravity/gemini-4-hydrogen-medium",
+        "entitlement": "antigravity"
+      }
+    ],
+    "code-reviewer": [
+      {
+        "model": "openai/gpt-6.2-sol#medium",
+        "entitlement": "chatgpt"
+      },
+      {
+        "model": "antigravity/gemini-4-hydrogen-medium",
+        "entitlement": "antigravity"
+      }
+    ],
+    "researcher": [
+      {
+        "model": "opencode/big-pickle",
+        "entitlement": "confirmed-free"
+      },
+      {
+        "model": "antigravity/gemini-4-hydrogen-low",
+        "entitlement": "antigravity"
+      }
+    ]
+  }
+}

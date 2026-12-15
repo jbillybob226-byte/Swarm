@@ -1,0 +1,24 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "swarm-workers-ai": {
+      "name": "Cloudflare Workers AI",
+      "package": "@opencode/ai/providers/cloudflare-workers-ai",
+      "env": ["SWARM_WORKERS_AI_TOKEN"],
+      "settings": {
+        "baseURL": "https://api.cloudflare.com/client/v4/accounts/{env:SWARM_WORKERS_AI_ACCOUNT_ID}/ai/v1"
+      },
+      "models": {
+        "gpt-oss-20b": {
+          "name": "GPT-OSS 20B",
+          "modelID": "@cf/openai/gpt-oss-20b",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"]
+          }
+        }
+      }
+    }
+  }
+}

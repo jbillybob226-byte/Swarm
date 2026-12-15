@@ -1,0 +1,22 @@
+# Local data and credentials
+.env
+.env.*
+*.env
+*.env.*
+!.env.example
+.swarm/
+secrets/
+credentials.json
+auth.json
+.npmrc
+*.pem
+*.key
+*.pfx
+*.p12
+*.jks
+*.keystore
+*.log
+node_modules/
+dist/
+coverage/
+__pycache__/

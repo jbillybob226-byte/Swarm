@@ -1,0 +1,28 @@
+{
+  "tasks": [
+    {
+      "id": "api",
+      "agent": "backend",
+      "owned": [
+        "src/backend"
+      ],
+      "prompt": "Implement the backend portion of the contract in ARCHITECTURE.md. Report the interface and checks."
+    },
+    {
+      "id": "ui",
+      "agent": "frontend",
+      "owned": [
+        "src/frontend"
+      ],
+      "prompt": "Implement the frontend portion using the contract in ARCHITECTURE.md. Report the observable behavior and checks."
+    },
+    {
+      "id": "tests",
+      "agent": "test-engineer",
+      "owned": [
+        "test"
+      ],
+      "prompt": "Write tests for the acceptance criteria in ARCHITECTURE.md. Report the checks and any gaps."
+    }
+  ]
+}
