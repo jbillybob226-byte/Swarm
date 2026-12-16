@@ -1,12 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { lookup } from 'node:dns/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { binary, command, git, isFile } from './process.mjs';
 import { classify, confirm, eligibleRoutes, isConfirmed, routes } from './routes.mjs';
 import { antigravity, attemptTask, codex, pool, sharedCooldowns, verifyBase } from './runner.mjs';
-import { assertProjectCheckout, clean, commit, googleHandoff, initialize, integrate, lock, packet, projectRoot, separate, tasks, validateDiff, worktree } from './worktree.mjs';
+import { assertProjectCheckout, clean, commit, googleHandoff, initialize, inside, integrate, lock, packet, pendingWorker, projectRoot, separate, tasks, validateDiff, worktree } from './worktree.mjs';
 
 const template = dirname(dirname(fileURLToPath(import.meta.url)));
 const [action = 'help', ...args] = process.argv.slice(2);
@@ -39,13 +39,19 @@ export async function check(root) {
   const result = await command(process.execPath,testArgs,root);
   const lines = result.stdout.split(/\r?\n/);
   const totals = lines.filter(line => /^# (tests|pass|fail|skipped|duration_ms)\s+[\d.]+$/.test(line));
+  if (result.code !== 0 || result.timedOut || result.overflow) {
+    for (const line of totals) console.log(line);
+    console.log(result.timedOut ? 'Test command timed out.' : result.overflow ? 'Test command exceeded the output limit.' :
+      'Test command failed. Run the project test command to inspect its output.');
+    return false;
+  }
   if (!hasPackage && !lines.some(line => /^# tests [1-9]/.test(line))) {
     console.log('No Node tests found. Add an acceptance test before integration.');
     return false;
   }
   for (const line of totals) console.log(line);
-  console.log(result.code === 0 ? 'Test command passed.' : 'Test command failed. Run the project test command to inspect its output.');
-  return result.code === 0 && !result.timedOut && !result.overflow;
+  console.log('Test command passed.');
+  return true;
 }
 
 async function health(root) {
@@ -92,15 +98,17 @@ async function health(root) {
 const psQuote = value => "'" + value.replaceAll("'","''") + "'";
 const taskFileArg = file => file ? ' --tasks ' + psQuote(file) : '';
 
-function showResult(task,result,wt,file) {
+function showResult(task,result,wt,file,{temporary = false, allowPlus = false} = {}) {
   for (const outcome of result.outcomes || []) summary(outcome);
   if (result.error) console.log(task.id + ': ' + result.error);
   if (result.final) present(result.final);
   else if (wt) {
-    const recovery = '.\\Swarm.ps1 recover --id ' + task.id + taskFileArg(file);
+    const recovery = temporary ? undefined : '.\\Swarm.ps1 recover --id ' + task.id +
+      (allowPlus ? ' --use-chatgpt-quota' : '') + taskFileArg(file);
     summary({task:task.id,worktree:wt.path,status:result.status ?? 'error',
       retryAfter:result.pausedUntil ? new Date(result.pausedUntil).toISOString() : undefined,recovery});
-    console.log('From the main checkout, run ' + recovery);
+    console.log(temporary ? 'Inspect the reported worktree before retrying the original command.' :
+      'From the main checkout, run ' + recovery);
   }
   return Boolean(result.final);
 }
@@ -137,7 +145,9 @@ async function main() {
   if (action === 'usage') {
     const path = join(root,'.swarm','usage.jsonl');
     if (existsSync(path)) {
-      for (const line of readFileSync(path,'utf8').trim().split(/\r?\n/)) summary(JSON.parse(line));
+      for (const line of readFileSync(path,'utf8').split(/\r?\n/)) {
+        if (line.trim()) summary(JSON.parse(line));
+      }
     } else console.log('No metered runs recorded.');
     return;
   }
@@ -172,7 +182,7 @@ async function main() {
     if (action === 'recover') {
       if (!one) throw new Error('Supply a task ID.');
       const wt = worktree(root,one);
-      if (existsSync(join(wt.path,'.swarm','opencode.original.json'))) {
+      if (pendingWorker(wt)) {
         summary({task:one.id,worktree:wt.path,status:'exit-unverified',next:'Confirm the worker has exited and restore its config backup before continuing. See README.md.'});
         process.exitCode = 1;
         return;
@@ -192,11 +202,18 @@ async function main() {
           next:(dirty ? '.\\Swarm.ps1 commit ' : '.\\Swarm.ps1 integrate ') + one.id + taskFileArg(file)});
       }
       const cooldowns = sharedCooldowns(root);
-      const options = eligibleRoutes(root,one,config);
+      const allowPlus = has('--use-chatgpt-quota');
+      if (one.next) {
+        const next = googleHandoff(one.next) ? '.\\Swarm.ps1 antigravity ' + one.id :
+          one.next === 'codex' ? '.\\Swarm.ps1 codex ' + one.id + ' --use-chatgpt-quota' :
+          '.\\Swarm.ps1 handoff ' + one.id;
+        return summary({...base,status:'ready-for-handoff',next:next + taskFileArg(file)});
+      }
+      const options = eligibleRoutes(root,one,config,{allowPlus});
       const retryAt = Math.min(...options.map(route => cooldowns[route.model.split('/')[0]] ?? 0));
       summary({...base,status:retryAt > Date.now() && Number.isFinite(retryAt) ? 'cooldown' : options.length ? 'ready-to-retry' : 'no-confirmed-route',
         retryAfter:Number.isFinite(retryAt) && retryAt > Date.now() ? new Date(retryAt).toISOString() : undefined,
-        next:'.\\Swarm.ps1 run --id ' + one.id + ' --workers 1' + taskFileArg(file)});
+        next:'.\\Swarm.ps1 run --id ' + one.id + ' --workers 1' + (allowPlus ? ' --use-chatgpt-quota' : '') + taskFileArg(file)});
       return;
     }
     if (action === 'codex') {
@@ -223,7 +240,8 @@ async function main() {
       return;
     }
     if (action === 'integrate') {
-      const ids = args.filter(arg => !arg.startsWith('--') && arg !== file);
+      const taskFlag = args.indexOf('--tasks');
+      const ids = args.filter((arg,index) => !arg.startsWith('--') && (taskFlag < 0 || index !== taskFlag + 1));
       if (!ids.length || new Set(ids).size !== ids.length) throw new Error('Supply unique, reviewed task IDs in merge order.');
       const entries = ids.map(value => {
         const task = list.find(item => item.id === value);
@@ -238,8 +256,7 @@ async function main() {
         const uid = Date.now().toString(36);
         const base = action === 'review' ? verifyBase(root,selected('--base') || 'HEAD^') : undefined;
         const brief = resolve(root,selected('--brief') || 'TASKS.md');
-        const briefRelative = relative(root,brief);
-        if (action === 'plan' && (briefRelative.startsWith('..') || isAbsolute(briefRelative))) {
+        if (action === 'plan' && (!inside(root,brief) || (existsSync(brief) && !inside(root,realpathSync.native(brief))))) {
           throw new Error('The brief must be inside the project.');
         }
         const task = {
@@ -248,15 +265,20 @@ async function main() {
           prompt: action === 'review' ? 'Inspect git diff --no-ext-diff '+base+' HEAD and relevant tests.' :
             action === 'plan' ? readFileSync(brief,'utf8').slice(0,8000) : ''
         };
-        if (action === 'probe' && !selected('--model')) throw new Error('Supply the exact confirmed model using --model.');
+        const exact = selected('--model');
+        const allowPlus = has('--use-chatgpt-quota');
+        if (action === 'probe' && !exact) throw new Error('Supply the exact confirmed model using --model.');
         if (action === 'probe') {
-          task.agent = Object.keys(config.routes).find(role => config.routes[role].some(route =>
-            route.model === selected('--model') && isConfirmed(root,route)));
-          if (!task.agent) throw new Error('Confirm that route before sending a probe.');
+          task.agent = Object.keys(config.routes).find(agent => eligibleRoutes(root,{agent},config,{exact,allowPlus}).length);
+          if (!task.agent) {
+            const confirmed = Object.values(config.routes).flat().some(route => route.model === exact && isConfirmed(root,route));
+            throw new Error(confirmed ? 'Pass --use-chatgpt-quota to probe this confirmed ChatGPT fallback.' :
+              'Confirm that route before sending a probe.');
+          }
         }
         const wt = worktree(root,task,true);
-        const result = await attemptTask(root,task,wt,config,{exact:selected('--model'),probe:action==='probe'});
-        process.exitCode = showResult(task,result) ? 0 : 1;
+        const result = await attemptTask(root,task,wt,config,{exact,probe:action==='probe',allowPlus:action==='probe' && allowPlus});
+        process.exitCode = showResult(task,result,wt,undefined,{temporary:true}) ? 0 : 1;
         return;
       }
     }
@@ -275,9 +297,11 @@ async function main() {
       }
       return attemptTask(root,task,wt,config,{cooldowns,allowPlus:has('--use-chatgpt-quota')});
     });
-    process.exitCode = results.map((result,index) => showResult(entries[index],result,ready[index].wt,file)).every(Boolean) ? 0 : 1;
+    process.exitCode = results.map((result,index) => showResult(entries[index],result,ready[index].wt,file,
+      {allowPlus:has('--use-chatgpt-quota')})).every(Boolean) ? 0 : 1;
   } finally { unlock(); }
 }
 
-const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isEntrypoint = process.argv[1] && existsSync(process.argv[1]) &&
+  realpathSync.native(process.argv[1]) === realpathSync.native(fileURLToPath(import.meta.url));
 if (isEntrypoint) main().catch(error => { console.error(error.message); process.exitCode = 1; });

@@ -59,10 +59,12 @@ Run only the confirmation commands for your verified routes. If an exact ID has 
 
 ## 4. Run a coding wave
 
+The [Swarm user manual](SWARM%20USER%20MANUAL.md) includes an example task packet and detailed recovery steps.
+
 1. Write the shared contract in `ARCHITECTURE.md` and the plan in `TASKS.md`. With a confirmed coordinator route, `.\Swarm.ps1 plan` can propose tasks.
 2. Review the plan and fill out `tasks.json` using the included examples. Give each task a distinct ID, non-overlapping owned paths, acceptance criteria, and any prerequisites. Commit the contract, task definitions, and acceptance tests before creating worktrees.
 3. Save the starting commit with `$baseCommit = git rev-parse HEAD`. Run `.\Swarm.ps1 run --workers 1` for a first wave. Use `--workers 2` or `--workers 3` when your providers and tasks permit. `--id api` selects one task. `--tasks tasks-wave-2.json` selects another committed task file.
-4. Run `.\Swarm.ps1 prepare api` to see its worktree path. Swarm stores worktrees beside the project in a folder such as `My Project.worktrees`. Check `git status --short` and `git diff HEAD` inside each worktree. Open untracked files separately and review generated tests before running them.
+4. Run `.\Swarm.ps1 prepare api` to see its worktree path. Swarm stores worktrees beside the project in a folder such as `My Project.worktrees`. Check `git status --short`, `git diff --cached`, and `git diff` inside each worktree. Open untracked files separately and review generated tests before running them.
 5. Back in the main checkout, use `.\Swarm.ps1 commit api` to commit the reviewed task. After committing the selected tasks, use `.\Swarm.ps1 integrate api ui tests`, substituting the reviewed task IDs in dependency order. The project test command runs during integration. With a `package.json` it uses `npm run test`. Otherwise it runs `node --test` and requires at least one test. Run `.\Swarm.ps1 review --base $baseCommit` for a model-assisted review.
 6. Check `.\Swarm.ps1 usage` for metering. On a failed run, follow the printed `recover` command. Inspect edits in the task worktree before retrying. If integration stops on a conflict or failing test, inspect `git status` and review the state before resuming. `.\Swarm.ps1 help` lists the commands.
 

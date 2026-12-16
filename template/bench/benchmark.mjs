@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { command, git } from '../scripts/process.mjs';
 import { confirm, eligibleRoutes, readJson, routes } from '../scripts/routes.mjs';
@@ -165,6 +165,34 @@ async function verifyFailClosed(root,config) {
   write(scope.path,'outside.txt','This file is outside the task scope.\n');
   assert.throws(()=>commit(root,scopeTask),/ownership/);
   assert.equal(git(scope.path,['diff','--cached','--name-only']).trim(),'');
+
+  const stagedTask = {...task,id:'staged-scope'};
+  const staged = worktree(root,stagedTask,true);
+  const outside = 'src/frontend.mjs';
+  write(staged.path,outside,'// Staged change outside ownership\n');
+  git(staged.path,['add',outside]);
+  write(staged.path,outside,fixtureFiles[outside]);
+  write(staged.path,'src/backend.mjs',patches.backend['src/backend.mjs']);
+  assert.throws(()=>commit(root,stagedTask),/ownership/);
+  assert.equal(git(staged.path,['diff','--cached','--name-only']).trim(),outside);
+
+  const reservedTask = {...task,id:'entitlements'};
+  const reserved = worktree(root,reservedTask,true);
+  assert.equal(worktree(root,reservedTask).path,reserved.path);
+  assert.ok(Array.isArray(readJson(join(root,'.swarm','entitlements.json'))));
+
+  const metadataName = stagedTask.id + '.json';
+  renameSync(join(root,'.swarm','worktrees',metadataName),join(root,'.swarm',metadataName));
+  assert.equal(worktree(root,stagedTask).path,staged.path);
+
+  const pendingTask = {...task,id:'pending-worker'};
+  const pending = worktree(root,pendingTask,true);
+  write(pending.path,'.swarm/opencode.original.json',readText(pending.path,'opencode.json'));
+  const blocked = await attemptTask(root,pendingTask,pending,config,{
+    drive:async () => assert.fail('A worktree with a pending worker started another worker')
+  });
+  assert.equal(blocked.status,'exit-unverified');
+  assert.throws(()=>commit(root,pendingTask),/worker has exited/);
 }
 
 async function verifyDispatchAndCooldown(root, primary) {
@@ -183,7 +211,7 @@ async function verifyDispatchAndCooldown(root, primary) {
       response: 'AGY_OK',
       num_turns: 2,
       usage: { input_tokens: 120, output_tokens: 15, cache_read_tokens: 30 }
-    })
+    },null,2)
   });
   assert.equal(agyParsed.final, 'AGY_OK');
   assert.equal(agyParsed.tokens.input, 120);
@@ -250,6 +278,25 @@ async function verifyDispatchAndCooldown(root, primary) {
   const withPlus = {...config,routes:{...config.routes,backend:[primary,sol]}};
   assert.deepEqual(eligibleRoutes(root,active,withPlus),[primary]);
   assert.deepEqual(eligibleRoutes(root,active,withPlus,{allowPlus:true}),[primary,sol]);
+  const probeArgs = ['scripts/swarm.mjs','probe','--model',sol.model];
+  const probeOptions = {env:{...process.env,OPENCODE_EXE:join(root,'mock-opencode-unavailable.exe')}};
+  write(root,'routes.json',JSON.stringify(withPlus,null,2) + '\n');
+  git(root,['add','routes.json']);
+  git(root,['commit','-m','Test fallback-only probe']);
+  const gatedProbe = await command(process.execPath,probeArgs,root,probeOptions);
+  assert.equal(gatedProbe.code,1);
+  assert.match(gatedProbe.stderr,/--use-chatgpt-quota/);
+  const explicitProbe = await command(process.execPath,[...probeArgs,'--use-chatgpt-quota'],root,probeOptions);
+  assert.equal(explicitProbe.code,1);
+  assert.match(explicitProbe.stdout,/"agent":"backend".*"status":"unavailable"/);
+
+  withPlus.routes.debugger = [sol];
+  write(root,'routes.json',JSON.stringify(withPlus,null,2) + '\n');
+  git(root,['add','routes.json']);
+  git(root,['commit','-m','Test exact probe role selection']);
+  const primaryProbe = await command(process.execPath,probeArgs,root,probeOptions);
+  assert.equal(primaryProbe.code,1);
+  assert.match(primaryProbe.stdout,/"agent":"debugger".*"status":"unavailable"/);
   for (const workers of [1,2,3]) {
     let active = 0, peak = 0;
     await pool([1,2,3,4],workers,async () => {

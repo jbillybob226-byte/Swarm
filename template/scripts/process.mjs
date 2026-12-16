@@ -6,7 +6,9 @@ export function binary(tool) {
   const override = process.env[tool.toUpperCase() + '_EXE'];
   if (override) {
     const file = resolve(override);
-    if (!existsSync(file) || !file.toLowerCase().endsWith('.exe')) throw new Error(tool + ' override must point to an .exe');
+    if (!isFile(file) || !file.toLowerCase().endsWith('.exe')) {
+      throw Object.assign(new Error(tool + ' override must point to an .exe'),{code:'SWARM_TOOL_UNAVAILABLE'});
+    }
     return file;
   }
   const where = spawnSync('where.exe', [tool + '.exe'], { encoding: 'utf8', windowsHide: true });
@@ -40,7 +42,8 @@ export function binary(tool) {
     const binExe = join(local, 'agy', 'bin', 'agy.exe');
     if (existsSync(binExe)) return binExe;
   }
-  throw new Error(tool + ' executable not found. Set ' + tool.toUpperCase() + '_EXE to its absolute path.');
+  throw Object.assign(new Error(tool + ' executable not found. Set ' + tool.toUpperCase() + '_EXE to its absolute path.'),
+    {code:'SWARM_TOOL_UNAVAILABLE'});
 }
 
 export function command(exe, args, cwd, options = {}) {
@@ -49,14 +52,14 @@ export function command(exe, args, cwd, options = {}) {
     const child = spawn(exe, args, { cwd, env, windowsHide: true, stdio: ['pipe','pipe','pipe'] });
     const start = Date.now();
     let stdout = '', stderr = '', timedOut = false, overflow = false;
-    let drainTimer, forceTimer, settled = false, exited = false, pendingLine = '';
+    let drainTimer, forceTimer, settled = false, exited = false, pendingLine = '', spawnFailed = false;
     const finish = code => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(drainTimer);
       clearTimeout(forceTimer);
-      resolveResult({code,stdout,stderr,timedOut,overflow,exited,ms:Date.now()-start});
+      resolveResult({code,stdout,stderr,timedOut,overflow,exited,spawnFailed,ms:Date.now()-start});
     };
     const closePipes = () => {
       child.stdin.destroy();
@@ -65,7 +68,7 @@ export function command(exe, args, cwd, options = {}) {
       child.unref();
     };
     const stop = () => {
-      if (!child.pid) return;
+      if (!child.pid || exited || forceTimer) return;
       if (process.platform === 'win32') {
         const system = process.env.SystemRoot || 'C:\\Windows';
         execFile(join(system,'System32','taskkill.exe'), ['/pid',String(child.pid),'/t','/f'],
@@ -96,7 +99,14 @@ export function command(exe, args, cwd, options = {}) {
     collect(child.stderr, part => { stderr += part; });
     child.stdin.on('error', () => {});
     child.stdin.end(input);
-    child.once('error', () => { stderr += 'spawn failed'; finish(1); });
+    child.once('error', error => {
+      if (!child.pid) {
+        spawnFailed = true;
+        exited = true; // No worker was started.
+        stderr += 'spawn failed: ' + (error.code || 'unknown error');
+        finish(1);
+      }
+    });
     child.once('exit', code => {
       exited = true;
       drainTimer = setTimeout(() => { closePipes(); finish(code); },1000);

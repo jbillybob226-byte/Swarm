@@ -62,7 +62,7 @@ export function classify(result) {
   if (result.errorStatus === 402 || /\binsufficient.quota\b|billing|payment.required/i.test(result.failureText || '')) return 'billing';
   if (result.errorStatus === 401 || result.errorStatus === 403 ||
       /unauthorized|forbidden|missing.*credential|not authenticated/i.test(result.failureText || '')) return 'auth';
-  if ([500,502,503,504].includes(result.errorStatus) ||
+  if (result.spawnFailed || [500,502,503,504].includes(result.errorStatus) ||
       /ENOTFOUND|EAI_AGAIN|ECONNRESET|EACCES|model not found|unable to connect|service unavailable/i.test(result.failureText || '')) return 'unavailable';
   if (result.errorStatus || result.failed || result.code !== 0) return 'error';
   return result.final?.trim() ? 'ok' : 'incomplete';

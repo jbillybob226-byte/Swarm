@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { binary, command, git } from './process.mjs';
 import { classify, eligibleRoutes, readOnly, usageLog } from './routes.mjs';
-import { clean, packet, validateDiff } from './worktree.mjs';
+import { clean, packet, pendingWorker, validateDiff } from './worktree.mjs';
 
 function numeric(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
@@ -137,7 +137,7 @@ export async function runOpenCode({ task, wt, model, prompt, timeout, probe = fa
       }});
     return parseRun(result);
   } finally {
-    if (!result || result.exited || result.code !== null) {
+    if (!result || result.exited) {
       writeFileSync(path,original);
       rmSync(backup);
     }
@@ -151,13 +151,10 @@ function readCooldowns(root) {
 }
 
 export function parseAntigravity(result) {
-  let data = null;
-  const lines = result.stdout.trim().split(/\r?\n/).reverse();
-  for (const line of lines) {
-    data = eventFrom(line);
-    if (data && typeof data === 'object' && ('response' in data || 'status' in data)) break;
-    data = null;
-  }
+  const stdout = result.stdout.trim();
+  const isReport = data => data && typeof data === 'object' && ('response' in data || 'status' in data);
+  const whole = eventFrom(stdout);
+  const data = isReport(whole) ? whole : stdout.split(/\r?\n/).reverse().map(eventFrom).find(isReport);
   const usage = data?.usage ?? {};
   const hasUsage = typeof usage.input_tokens === 'number' || typeof usage.output_tokens === 'number';
   const ok = result.code === 0 && !result.timedOut && !result.overflow && (!data || data.status === 'SUCCESS');
@@ -209,12 +206,19 @@ export async function runAntigravity({ task, wt, model, prompt, timeout, probe =
   ];
   const result = await command(exe, args, wt.path, { timeout, env: providerEnv() });
   const parsed = parseAntigravity(result);
-  if (!isReadOnly && !clean(wt.path)) parsed.editAttempted = true;
+  if (result.exited && !isReadOnly && !clean(wt.path)) parsed.editAttempted = true;
   if (classify(parsed) === 'quota') onQuota?.(0);
   return parsed;
 }
 
-const defaultDrive = args => args.model.startsWith('antigravity/') ? runAntigravity(args) : runOpenCode(args);
+async function defaultDrive(args) {
+  try {
+    return await (args.model.startsWith('antigravity/') ? runAntigravity(args) : runOpenCode(args));
+  } catch (error) {
+    if (error.code !== 'SWARM_TOOL_UNAVAILABLE') throw error;
+    return parseRun({code:1,exited:true,spawnFailed:true,stdout:'',stderr:error.message,ms:0});
+  }
+}
 
 export async function attemptTask(root, task, wt, config, {
   drive = defaultDrive, exact, probe = false, cooldowns = readCooldowns(root), now = Date.now,
@@ -222,6 +226,7 @@ export async function attemptTask(root, task, wt, config, {
 } = {}) {
   const chain = eligibleRoutes(root,task,config,{exact,allowPlus});
   const startHead = wt.head();
+  if (pendingWorker(wt)) return {outcomes:[],final:'',status:'exit-unverified'};
   if (!clean(wt.path)) return {outcomes:[],final:'',status:'worktree-has-changes'};
   const outcomes = [];
   let pausedUntil;
@@ -238,13 +243,17 @@ export async function attemptTask(root, task, wt, config, {
       sawQuota = true;
       cooldowns[provider] = Math.max(cooldowns[provider] ?? 0,now() + Math.max(config.cooldownSeconds*1000,delay));
     };
-    const result = await drive({task,wt,model,prompt:probe ? 'Reply with exactly SWARM_READY.' : packet(root,task,wt,{managedOpenCode:true}),
+    const result = await drive({task,wt,model,prompt:probe ? 'Reply with exactly SWARM_READY.' :
+      packet(root,task,wt,{managedOpenCode:!model.startsWith('antigravity/')}),
       timeout:config.timeoutSeconds*1000,probe,onQuota:pause});
     if (!sawQuota && classify(result) === 'quota') pause(result.retryAfterMs);
     if (sawQuota) writeFileSync(cooldownFile(root),JSON.stringify(cooldowns,null,2) + '\n');
-    let scope = true;
-    try { validateDiff(task,wt); } catch { scope = false; }
-    const status = classify({...result,denied:!scope || startHead !== wt.head()});
+    let denied = false;
+    if (result.exited) {
+      try { validateDiff(task,wt); } catch { denied = true; }
+      denied ||= startHead !== wt.head();
+    }
+    const status = result.exited ? classify({...result,denied}) : 'exit-unverified';
     let outcome = {task:task.id,agent:task.agent,model,entitlement,status,ms:result.ms,
       input:result.tokenReports ? result.tokens.input : null,output:result.tokenReports ? result.tokens.output : null,
       cacheRead:result.tokenReports ? result.tokens.cacheRead : null,cacheWrite:result.tokenReports ? result.tokens.cacheWrite : null,
@@ -258,7 +267,7 @@ export async function attemptTask(root, task, wt, config, {
     if (outcome.status === 'ok') return {outcomes,final:result.final};
     if (!clean(wt.path) || wt.head() !== startHead) return {outcomes,final:'',
       status:sawQuota ? 'quota-with-changes' : status,pausedUntil:cooldowns[provider]};
-    if (!['quota','auth','unavailable','billing'].includes(status) || result.editAttempted) break;
+    if (!['quota','auth','unavailable','billing'].includes(status) || result.editAttempted || startHead !== wt.base) break;
   }
   return {outcomes,final:'',status:outcomes.at(-1)?.status ?? (pausedUntil ? 'cooldown' : 'no-confirmed-route'),
     pausedUntil:pausedUntil ?? (outcomes.length ? cooldowns[outcomes.at(-1).model.split('/')[0]] : undefined)};
@@ -285,7 +294,9 @@ export function reviewPrompt(base) {
 }
 
 export async function codex(root, task, wt) {
+  if (pendingWorker(wt)) return {status:'exit-unverified',final:''};
   if (!clean(wt.path)) throw new Error('Start with a clean worktree.');
+  const head = wt.head();
   const exe = binary('codex');
   const auth = await command(exe,['login','status'],wt.path,{timeout:15000,env:providerEnv()});
   if (auth.code !== 0 || !/Logged in using ChatGPT/i.test(auth.stdout + auth.stderr)) {
@@ -295,11 +306,16 @@ export async function codex(root, task, wt) {
   const result = await command(exe,['-a','never',...windowsSandbox,'exec','--ignore-user-config','--ephemeral',
     '--sandbox',task.owned.length ? 'workspace-write' : 'read-only',
     '--json','--color','never','-'],wt.path,{input:packet(root,task,wt),timeout:240000,env:providerEnv()});
-  validateDiff(task,wt);
+  let denied = false;
+  if (result.exited) {
+    try { validateDiff(task,wt); } catch { denied = true; }
+    denied ||= head !== wt.head();
+  }
   let final = '', usage, toolCalls = 0, toolErrors = 0, failed = false;
   for (const line of result.stdout.split(/\r?\n/)) {
     let event;
     try { event = JSON.parse(line); } catch { continue; }
+    if (!event || typeof event !== 'object') continue;
     if (event.type === 'item.completed' && event.item?.type === 'agent_message') final = event.item.text;
     if (event.type === 'item.completed' && event.item?.type === 'command_execution') {
       toolCalls++;
@@ -308,7 +324,7 @@ export async function codex(root, task, wt) {
     if (event.type === 'turn.completed') usage = event.usage;
     if (event.type === 'turn.failed' || event.type === 'error') failed = true;
   }
-  const status = result.code === 0 && !failed && final ? 'ok' : result.timedOut ? 'timeout' : 'error';
+  const status = !result.exited ? 'exit-unverified' : classify({...result,failed,final,denied});
   usageLog(root,{task:task.id,agent:task.agent,model:'codex/default',entitlement:'chatgpt',status,ms:result.ms,
     input:usage?.input_tokens ?? null,output:usage?.output_tokens ?? null,cacheRead:usage?.cached_input_tokens ?? null,
     tools:toolCalls,toolErrors});
@@ -316,11 +332,17 @@ export async function codex(root, task, wt) {
 }
 
 export async function antigravity(root, task, wt, { model, timeout = 240000 } = {}) {
+  if (pendingWorker(wt)) return {status:'exit-unverified',final:''};
   if (!clean(wt.path)) throw new Error('Start with a clean worktree.');
+  const head = wt.head();
   const chosen = model || defaultAntigravityModel(task);
   const result = await runAntigravity({ task, wt, model: chosen, prompt: packet(root, task, wt), timeout });
-  validateDiff(task, wt);
-  const status = classify(result);
+  let denied = false;
+  if (result.exited) {
+    try { validateDiff(task,wt); } catch { denied = true; }
+    denied ||= head !== wt.head();
+  }
+  const status = !result.exited ? 'exit-unverified' : classify({...result,denied});
   usageLog(root, {
     task: task.id, agent: task.agent, model: chosen, entitlement: 'antigravity', status, ms: result.ms,
     input: result.tokenReports ? result.tokens.input : null,
