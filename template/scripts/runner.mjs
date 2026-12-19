@@ -1,26 +1,24 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { binary, command, git } from './process.mjs';
 import { classify, eligibleRoutes, readOnly, usageLog } from './routes.mjs';
 import { clean, packet, pendingWorker, validateDiff } from './worktree.mjs';
+import { findKey, keyVariables, pauseKey, readVault, routeKeys, unlockKey, updateVault } from './keys.mjs';
+import { quotaDeadline, refreshMeters, retryAfterMs, routeAvailability } from './quota.mjs';
 
 function numeric(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
-}
-
-function retryAfterMs(error) {
-  const headers = error?.data?.responseHeaders ?? error?.responseHeaders ?? {};
-  const header = Object.entries(headers).find(([name]) => name.toLowerCase() === 'retry-after')?.[1];
-  const value = Array.isArray(header) ? header[0] : header;
-  if (typeof value !== 'string' && typeof value !== 'number') return 0;
-  return numeric(Number.isFinite(Number(value)) ? Number(value) * 1000 : Date.parse(value) - Date.now());
 }
 
 function eventFrom(line) {
   try { return JSON.parse(line); } catch { return null; }
 }
 
-const eventStatus = event => Number(event.error?.data?.statusCode ?? event.error?.statusCode ?? event.statusCode);
+const eventStatus = event => Number(event.error?.data?.statusCode ?? event.error?.statusCode ??
+  event.error?.status ?? event.error?.response?.status ?? event.statusCode);
+const errorMessage = event => JSON.stringify(event.error ?? event,
+  (name,value)=>/^(?:headers|responseHeaders|requestHeaders)$/i.test(name) ? undefined : value);
 
 export function parseRun(result) {
   const output = { ...result, failureText:result.stderr, tokens:{input:0,output:0,cacheRead:0,cacheWrite:0},
@@ -36,7 +34,7 @@ export function parseRun(result) {
     }
     if (event.type === 'error') {
       output.failed = true;
-      output.failureText += ' ' + JSON.stringify(event.error ?? event);
+      output.failureText += ' ' + errorMessage(event);
       output.errorStatus = eventStatus(event) || output.errorStatus;
       output.retryAfterMs = Math.max(output.retryAfterMs || 0,retryAfterMs(event.error));
     }
@@ -71,7 +69,7 @@ export function parseRun(result) {
   return output;
 }
 
-function scopedConfig(original, task, model) {
+function scopedConfig(original, task, model, interaction) {
   const config = JSON.parse(original.toString('utf8').replace(/^\uFEFF/,''));
   const provider = model.split('/')[0];
   const base = config.permissions || [];
@@ -99,6 +97,15 @@ function scopedConfig(original, task, model) {
     ...protectedEdits,
     ...checks.map(resource => ({action:'shell',resource,effect:'allow'}))
   ];
+  if (interaction) {
+    config.permissions.push({action:'question',resource:'*',effect:'allow'});
+    if (interaction.planning) {
+      config.agents = {...config.agents,'sprint-lead':{
+        description:'Read-only Swarm technical lead',mode:'primary',steps:12,
+        system:'You are the coordinator. Use question for product owner decisions. Follow the requested output schema. Do not implement or delegate.'
+      }};
+    }
+  }
   if (task.probe) {
     config.agents = {...config.agents, 'connectivity-check': {
       description:'Checks access to the selected model', mode:'primary', steps:1,
@@ -109,13 +116,19 @@ function scopedConfig(original, task, model) {
   return JSON.stringify(config,null,2);
 }
 
-function providerEnv() {
+export function providerEnv(key,secret,profile) {
   const entries = Object.entries(process.env).filter(([key]) =>
     !/^(OPENAI_API_KEY|OPENAI_BASE_URL|CODEX_API_KEY|OPENCODE_CONFIG(?:_DIR|_CONTENT)?|OPENCODE_DISABLE_PROJECT_CONFIG|OPENCODE_SERVER_.*)$/i.test(key));
-  return Object.fromEntries(entries);
+  if (!key) return Object.fromEntries(entries);
+  // Saved OpenCode connections take precedence over environment credentials.
+  const env = Object.fromEntries(entries.filter(([name])=>
+    !/^(?:OPENCODE_|OPENAI_|MISTRAL_|SWARM_|XDG_|CODEX_)|(?:_KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS)$/i.test(name)));
+  for (const part of ['DATA','CONFIG','CACHE','STATE']) env['XDG_'+part+'_HOME'] = join(profile,part);
+  env[keyVariables.get(key.service)] = secret;
+  return env;
 }
 
-export async function runOpenCode({ task, wt, model, prompt, timeout, probe = false, onQuota }) {
+export async function runOpenCode({ task, wt, model, prompt, timeout, probe = false, onQuota, key, interaction }) {
   const cwd = wt.path;
   const path = join(cwd,'opencode.json');
   const original = readFileSync(path);
@@ -124,22 +137,51 @@ export async function runOpenCode({ task, wt, model, prompt, timeout, probe = fa
   const backup = join(cwd,'.swarm','opencode.original.json');
   mkdirSync(join(cwd,'.swarm'),{recursive:true});
   writeFileSync(backup,original,{flag:'wx'});
-  let result;
+  let result, profile;
   try {
-    writeFileSync(path,scopedConfig(original,{...task,base:wt.base,probe,owned:probe ? [] : task.owned},model));
-    result = await command(exe,['run','--standalone','--archived','--format','json',
-      '--agent',probe ? 'connectivity-check' : task.agent,'--model',model,'--',prompt], cwd,{timeout,env:providerEnv(),
+    const config = scopedConfig(original,{...task,base:wt.base,probe,owned:probe ? [] : task.owned},model,interaction);
+    if (key) {
+      const settings = JSON.parse(config);
+      const extraConfig = ['opencode.jsonc','.opencode/opencode.json','.opencode/opencode.jsonc']
+        .some(file=>existsSync(join(cwd,file)));
+      if (extraConfig || key.service !== model.split('/')[0] || settings.providers?.[key.service] || settings.provider?.[key.service]) {
+        throw new Error('Stored keys require the matching built-in provider without project overrides.');
+      }
+      profile = mkdtempSync(join(tmpdir(),'swarm-profile-'));
+    }
+    const secret = key && unlockKey(key);
+    writeFileSync(path,config);
+    if (interaction) {
+      const {nativeRun} = await import('./native.mjs');
+      const ask = (form,active) => interaction.ask(secret ? JSON.parse(JSON.stringify(form).split(secret).join('[redacted]')) : form,active);
+      result = await nativeRun({exe,cwd,env:providerEnv(key,secret,profile),prompt,model,timeout,
+        agent:interaction.planning ? 'sprint-lead' : task.agent,signal:interaction.signal,ask,
+        onStdoutLine:line=>{
+          const event = eventFrom(line);
+          if (event?.type === 'error' && classify({errorStatus:eventStatus(event),failureText:errorMessage(event)}) === 'quota') {
+            onQuota?.(retryAfterMs(event.error));
+          }
+        }});
+    } else result = await command(exe,['run','--standalone','--archived','--format','json',
+      '--agent',probe ? 'connectivity-check' : task.agent,'--model',model,'--',prompt], cwd,{timeout,env:providerEnv(key,secret,profile),
       onStdoutLine: line => {
         const event = eventFrom(line);
-        if (event?.type === 'error' && classify({errorStatus:eventStatus(event),failureText:JSON.stringify(event.error)}) === 'quota') {
+        if (event?.type === 'error' && classify({errorStatus:eventStatus(event),failureText:errorMessage(event)}) === 'quota') {
           onQuota?.(retryAfterMs(event.error));
         }
       }});
-    return parseRun(result);
+    if (secret) {
+      result.stdout = result.stdout.split(secret).join('[redacted]');
+      result.stderr = result.stderr.split(secret).join('[redacted]');
+    }
+    const parsed = parseRun(result);
+    if (secret) parsed.final = parsed.final.split(secret).join('[redacted]');
+    return parsed;
   } finally {
     if (!result || result.exited) {
       writeFileSync(path,original);
       rmSync(backup);
+      if (profile) rmSync(profile,{recursive:true,force:true,maxRetries:3});
     }
   }
 }
@@ -147,7 +189,7 @@ export async function runOpenCode({ task, wt, model, prompt, timeout, probe = fa
 const cooldownFile = root => join(root,'.swarm','cooldowns.json');
 function readCooldowns(root) {
   const path = cooldownFile(root);
-  return existsSync(path) ? JSON.parse(readFileSync(path,'utf8')) : {};
+  return existsSync(path) ? JSON.parse(readFileSync(path,'utf8').replace(/^\uFEFF/,'')) : {};
 }
 
 export function parseAntigravity(result) {
@@ -222,39 +264,67 @@ async function defaultDrive(args) {
 
 export async function attemptTask(root, task, wt, config, {
   drive = defaultDrive, exact, probe = false, cooldowns = readCooldowns(root), now = Date.now,
-  allowPlus = false
+  allowPlus = false, interaction
 } = {}) {
-  const chain = eligibleRoutes(root,task,config,{exact,allowPlus});
+  const chain = eligibleRoutes(root,task,config,{exact,allowPlus})
+    .filter(route=>!interaction || keyVariables.has(route.model.split('/')[0]));
   const startHead = wt.head();
   if (pendingWorker(wt)) return {outcomes:[],final:'',status:'exit-unverified'};
-  if (!clean(wt.path)) return {outcomes:[],final:'',status:'worktree-has-changes'};
+  const startedDirty = !clean(wt.path);
+  if (startedDirty && !interaction?.rework) return {outcomes:[],final:'',status:'worktree-has-changes'};
+  if (startedDirty) validateDiff(task,wt);
   const outcomes = [];
   let pausedUntil;
-  // A fallback is a new session and is only safe before any edits. Never retry the same provider here.
-  for (const route of chain) {
+  const remember = until => {
+    if (Number.isFinite(until)) pausedUntil = Math.min(pausedUntil ?? Infinity,until);
+  };
+  if (drive === defaultDrive) await refreshMeters({
+    go:chain.some(route=>route.model.startsWith('opencode-go/')),
+    chatgpt:!interaction && config.sharedCodexQuota && chain.some(route=>route.entitlement === 'chatgpt')
+  });
+  // Freeze the order, but check availability immediately before each launch:
+  // another worker or project can pause or remove a key during an attempt.
+  const vault = readVault();
+  const candidates = chain.flatMap(route=>routeKeys(route,vault).map(key=>({route,id:key?.id})));
+  for (const {route,id} of candidates) {
+    if (interaction?.signal?.aborted) return {outcomes,final:'',status:'interrupted'};
     const {model,entitlement} = route;
     const provider = model.split('/')[0];
-    if ((cooldowns[provider] ?? 0) > now()) {
-      pausedUntil = Math.min(pausedUntil ?? Infinity,cooldowns[provider]);
-      continue;
-    }
-    let sawQuota = false;
+    const candidate = routeAvailability(route,config,cooldowns).find(row=>row.key?.id === id);
+    if (!candidate) continue;
+    const {key,until} = candidate;
+    if (until > now()) { remember(until); continue; }
+    let deadline, storeError;
     const pause = (delay = 0) => {
-      sawQuota = true;
-      cooldowns[provider] = Math.max(cooldowns[provider] ?? 0,now() + Math.max(config.cooldownSeconds*1000,delay));
+      deadline = Math.max(deadline || 0,quotaDeadline(config,route,key,delay,now()));
+      // This can be a stream callback. Propagate persistence failures after the worker exits.
+      try {
+        if (key) pauseKey(key,'quota',deadline,delay ? deadline : now()+config.cooldownSeconds*1000);
+        else {
+          const estimated = route.entitlement === 'chatgpt' && !delay;
+          const retryFloor = estimated ? now()+config.cooldownSeconds*1000 : deadline;
+          if (estimated) {
+            cooldowns.openaiEstimate = {until:deadline,retryFloor};
+          }
+          cooldowns[provider] = Math.max(cooldowns[provider] || 0,retryFloor);
+          writeFileSync(cooldownFile(root),JSON.stringify(cooldowns,null,2) + '\n');
+        }
+      } catch (error) { storeError = error; }
     };
-    const result = await drive({task,wt,model,prompt:probe ? 'Reply with exactly SWARM_READY.' :
-      packet(root,task,wt,{managedOpenCode:!model.startsWith('antigravity/')}),
-      timeout:config.timeoutSeconds*1000,probe,onQuota:pause});
-    if (!sawQuota && classify(result) === 'quota') pause(result.retryAfterMs);
-    if (sawQuota) writeFileSync(cooldownFile(root),JSON.stringify(cooldowns,null,2) + '\n');
+    const result = await drive({task,wt,model,key,prompt:probe ? 'Reply with exactly SWARM_READY.' :
+      packet(root,task,wt,{managedOpenCode:!model.startsWith('antigravity/')})+(interaction?.context?.() || ''),
+      timeout:config.timeoutSeconds*1000,probe,onQuota:pause,interaction});
+    if (!deadline && classify(result) === 'quota') pause(result.retryAfterMs);
+    if (storeError) throw storeError;
+    if (deadline) remember(deadline);
     let denied = false;
     if (result.exited) {
       try { validateDiff(task,wt); } catch { denied = true; }
       denied ||= startHead !== wt.head();
     }
     const status = result.exited ? classify({...result,denied}) : 'exit-unverified';
-    let outcome = {task:task.id,agent:task.agent,model,entitlement,status,ms:result.ms,
+    if (key && ['auth','billing'].includes(status)) pauseKey(key,status);
+    let outcome = {task:task.id,agent:task.agent,model,entitlement,keyLabel:key?.label,status,ms:result.ms,
       input:result.tokenReports ? result.tokens.input : null,output:result.tokenReports ? result.tokens.output : null,
       cacheRead:result.tokenReports ? result.tokens.cacheRead : null,cacheWrite:result.tokenReports ? result.tokens.cacheWrite : null,
       catalogCost:result.costReports ? result.cost : null,usageMayBePartial:!result.finished,
@@ -263,14 +333,54 @@ export async function attemptTask(root, task, wt, config, {
     if (status === 'ok' && probe && result.final.trim() !== 'SWARM_READY') outcome = {...outcome,status:'probe-mismatch'};
     usageLog(root,outcome);
     outcomes.push(outcome);
-    if (!result.exited) return {outcomes,final:'',status:'exit-unverified',pausedUntil:cooldowns[provider]};
+    if (!result.exited) return {outcomes,final:'',status:'exit-unverified',pausedUntil:deadline};
     if (outcome.status === 'ok') return {outcomes,final:result.final};
     if (!clean(wt.path) || wt.head() !== startHead) return {outcomes,final:'',
-      status:sawQuota ? 'quota-with-changes' : status,pausedUntil:cooldowns[provider]};
-    if (!['quota','auth','unavailable','billing'].includes(status) || result.editAttempted || startHead !== wt.base) break;
+      status:deadline ? 'quota-with-changes' : status,pausedUntil:deadline};
+    if (!['quota','auth','unavailable','billing'].includes(status) || startedDirty || result.editAttempted || startHead !== wt.base) break;
   }
-  return {outcomes,final:'',status:outcomes.at(-1)?.status ?? (pausedUntil ? 'cooldown' : 'no-confirmed-route'),
-    pausedUntil:pausedUntil ?? (outcomes.length ? cooldowns[outcomes.at(-1).model.split('/')[0]] : undefined)};
+  return {outcomes,final:'',status:outcomes.at(-1)?.status ??
+    (pausedUntil ? 'cooldown' : chain.length ? 'no-usable-key' : 'no-confirmed-route'),pausedUntil};
+}
+
+// Explicit probes use a disposable, tool-denied directory, never a user's worktree.
+export async function probeKeys(root,config,route,{drive = defaultDrive,now = Date.now} = {}) {
+  const keys = routeKeys(route).filter(Boolean);
+  if (!keys.length) throw new Error('This probe requires a stored key for the selected API route.');
+  for (const row of keys) {
+    const key = findKey(readVault(),row);
+    const started = now();
+    if (!key || key.disabled || key.retryFloor > started || key.meter?.until > started) continue;
+    const path = mkdtempSync(join(tmpdir(),'swarm-key-probe-'));
+    let result;
+    try {
+      writeFileSync(join(path,'opencode.json'),JSON.stringify({share:'disabled',snapshots:false,
+        permissions:[{action:'*',resource:'*',effect:'deny'}],
+        policies:['plugin.use','mcp.use','skill.use'].map(action=>({action,resource:'*',effect:'deny'}))}));
+      result = await drive({key,task:{agent:'coordinator',owned:[]},wt:{path},model:route.model,
+        probe:true,prompt:'Reply with exactly SWARM_READY.',timeout:Math.min(config.timeoutSeconds,60)*1000});
+    } finally {
+      if (!result || result.exited) rmSync(path,{recursive:true,force:true,maxRetries:3});
+    }
+    if (!result.exited) throw new Error('Probe exit unverified. Inspect '+path+' before retrying.');
+    let status = classify(result);
+    if (status === 'ok' && result.final.trim() !== 'SWARM_READY') status = 'probe-mismatch';
+    if (status === 'quota') {
+      const until = quotaDeadline(config,route,key,result.retryAfterMs,now());
+      pauseKey(key,status,until,result.retryAfterMs ? until : now()+config.cooldownSeconds*1000);
+    } else if (status === 'auth' || status === 'billing') pauseKey(key,status);
+    updateVault(vault=>{
+      const current = findKey(vault,key);
+      if (!current) return;
+      current.lastProbe = {checkedAt:started,model:route.model,status};
+      if (status === 'ok' && current.until === key.until && !(current.retryFloor > started)) {
+        delete current.until;
+        delete current.retryFloor;
+      }
+    });
+    usageLog(root,{task:'key-probe',model:route.model,keyLabel:key.label,status,ms:result.ms,
+      input:result.tokens?.input,output:result.tokens?.output,catalogCost:result.costReports ? result.cost : null});
+  }
 }
 
 export async function pool(entries, count, handle) {
@@ -302,16 +412,24 @@ export async function codex(root, task, wt) {
   if (auth.code !== 0 || !/Logged in using ChatGPT/i.test(auth.stdout + auth.stderr)) {
     throw new Error('Codex CLI ChatGPT login is required.');
   }
+  await refreshMeters({go:false,chatgpt:true});
+  const reset = readVault().codex?.until;
+  if (reset > Date.now()) return {status:'cooldown',final:'',pausedUntil:reset};
+  const input = packet(root,task,wt);
+  const marker = join(wt.path,'.swarm','codex.pending');
+  mkdirSync(join(wt.path,'.swarm'),{recursive:true});
+  writeFileSync(marker,String(process.pid),{flag:'wx'});
   const windowsSandbox = process.platform === 'win32' ? ['-c','windows.sandbox="unelevated"'] : [];
   const result = await command(exe,['-a','never',...windowsSandbox,'exec','--ignore-user-config','--ephemeral',
     '--sandbox',task.owned.length ? 'workspace-write' : 'read-only',
-    '--json','--color','never','-'],wt.path,{input:packet(root,task,wt),timeout:240000,env:providerEnv()});
+    '--json','--color','never','-'],wt.path,{input,timeout:240000,env:providerEnv()});
+  if (result.exited) rmSync(marker);
   let denied = false;
   if (result.exited) {
     try { validateDiff(task,wt); } catch { denied = true; }
     denied ||= head !== wt.head();
   }
-  let final = '', usage, toolCalls = 0, toolErrors = 0, failed = false;
+  let final = '', usage, toolCalls = 0, toolErrors = 0, failed = false, failureText = result.stderr;
   for (const line of result.stdout.split(/\r?\n/)) {
     let event;
     try { event = JSON.parse(line); } catch { continue; }
@@ -322,12 +440,20 @@ export async function codex(root, task, wt) {
       if (event.item.exit_code !== 0) toolErrors++;
     }
     if (event.type === 'turn.completed') usage = event.usage;
-    if (event.type === 'turn.failed' || event.type === 'error') failed = true;
+    if (event.type === 'turn.failed' || event.type === 'error') {
+      failed = true;
+      failureText += ' ' + errorMessage(event);
+    }
   }
-  const status = !result.exited ? 'exit-unverified' : classify({...result,failed,final,denied});
+  const status = !result.exited ? 'exit-unverified' : classify({...result,failed,failureText,final,denied});
   usageLog(root,{task:task.id,agent:task.agent,model:'codex/default',entitlement:'chatgpt',status,ms:result.ms,
     input:usage?.input_tokens ?? null,output:usage?.output_tokens ?? null,cacheRead:usage?.cached_input_tokens ?? null,
     tools:toolCalls,toolErrors});
+  if (status === 'quota') {
+    await refreshMeters({go:false,chatgpt:true,force:true});
+    const meter = readVault().codex;
+    if (meter?.until > Date.now()) return {status,final:'',pausedUntil:meter.until};
+  }
   return {status,final:status === 'ok' ? final : ''};
 }
 

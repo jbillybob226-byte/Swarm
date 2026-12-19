@@ -14,17 +14,20 @@
     $codex = Join-Path $codexDir 'codex.exe'
 
     $required = (Join-Path $nodeDir 'node.exe'), (Join-Path $gitDir 'git.exe'),
-        (Join-Path $bashDir 'bash.exe'), $openCode, $codex
+        (Join-Path $bashDir 'bash.exe'), $openCode
     foreach ($file in $required) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
             throw "Missing bundled file '$file'. Extract the entire Swarm package and retry."
         }
     }
 
-    $toolDirs = $nodeDir, $gitDir, $bashDir, $openCodeDir, $codexDir
+    $toolDirs = $nodeDir, $gitDir, $bashDir, $openCodeDir
+    if (Test-Path -LiteralPath $codex -PathType Leaf) {
+        $toolDirs += $codexDir
+        if (-not $env:CODEX_EXE) { $env:CODEX_EXE = $codex }
+    }
     $otherDirs = $env:Path -split ';' | Where-Object { $_ -and $_ -notin $toolDirs }
     $env:Path = ($toolDirs + @($otherDirs)) -join ';'
     $env:SWARM_DIST_ROOT = $Root
     if (-not $env:OPENCODE_EXE) { $env:OPENCODE_EXE = $openCode }
-    if (-not $env:CODEX_EXE) { $env:CODEX_EXE = $codex }
 } $PSScriptRoot

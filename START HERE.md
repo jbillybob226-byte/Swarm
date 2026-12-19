@@ -4,13 +4,19 @@ Swarm is a Windows x64 kit for planning and running coding tasks in isolated Git
 
 ## 1. Open Swarm
 
+Use [First run](FIRST%20RUN.md) for the shortest path from ZIP to project, or hand [Setup with AI](SETUP%20WITH%20AI.md) to your own ChatGPT.
+
+For optional interactive development, see [Agile in the Swarm terminal](AGILE.md). The portable terminal can launch Agile with Node, Git, Bash and OpenCode alone.
+
+The optional [shared key store and quota watcher](SWARM%20USER%20MANUAL.md#store-api-keys-and-monitor-limits) work across projects on this Windows account. The kit contains no keys.
+
 Double-click `Start-Swarm.cmd`, or open PowerShell in the kit folder and run:
 
 ```powershell
 .\Start-Swarm.cmd
 ```
 
-In the terminal it opens, run `node --version`, `git --version`, `opencode --version`, and `codex --version`. Use this terminal for the remaining steps. The launcher sets tool paths and the script execution policy for that terminal session only. To use an existing PowerShell terminal whose policy permits these scripts, run `. .\Enter-Swarm.ps1` from the kit folder.
+In the terminal it opens, run `node --version`, `git --version`, and `opencode --version`. Use this terminal for the remaining steps. The launcher sets tool paths and the script execution policy for that terminal session only. To use an existing PowerShell terminal whose policy permits these scripts, run `. .\Enter-Swarm.ps1` from the kit folder.
 
 ## 2. Run the demo and create a project
 

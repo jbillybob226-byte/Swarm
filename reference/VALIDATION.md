@@ -1,5 +1,34 @@
 # Windows validation
 
+## Interactive Agile verification on December 18, 2026
+
+**Result.** All 46 tests passed, with zero skips. The three native interaction tests also passed using the bundled OpenCode executable. The escalation test used an injected worker to verify that an exact confirmed Astra route, a complexity or failure trigger, run permission and owner selection were all required. Astra itself was not contacted.
+
+**Environment.** The source starter and portable templates matched before implementation and after synchronization. Original templates, tests, manuals and launcher scripts are backed up in the development workspace under `DEV tools/backup-before-agile-20261218-141346`. The optional workflow is documented in AGILE.md. Run `node --test --test-concurrency=2 --test-reporter=spec tests/*.test.mjs` from the starter source folder to reproduce the checks. The native tests require the OpenCode executable. Check the skipped count if running elsewhere.
+
+**Native interaction.** Swarm's ordinary OpenCode invocation uses the [noninteractive CLI](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/cli/src/run/noninteractive.ts), which cancels questions. The new adapter starts an authenticated loopback server per worker and submits native [question form replies](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/tool/plugin/question.ts). Both installed and portable OpenCode 2.5.1 binaries were tested against a local streaming model stub. Two successive questions in the same session included a multiselect. An unanswered form was cancelled without a subsequent model request or file edit.
+
+**Disposable sprint.** The real OpenCode adapter and scoped config ran one coordinator prompt and one worker prompt. The lead asked two questions, chose the target file and returned a plan. The worker asked two questions, then wrote `Pear in Red and Blue` into that file. Scripted owner input approved the trusted test, reviewed the result and accepted the increment. Git on the disposable checkout recorded one local merge. The targeted test and the integration suite passed. No external models, paid API access, user credentials or actual service quotas were used.
+
+**Usage.** That two-prompt scenario took seven local model requests, including the tool continuations. Swarm's initial packets were 2,151 and 1,479 characters. Those counts exclude OpenCode's system instructions, tools and accumulated conversation. The mock reported 100 input tokens and 20 output tokens per request. Swarm aggregated 700 and 140 respectively. These numbers verify accounting only. Live token requirements, model judgment, deadlines and price depend on the selected provider and work.
+
+**Scheduler and recovery.** Local Git fixtures used deterministic workers to keep one question open while a separate task passed its checks and merged. Dependent work waited for the approved prerequisite. Other fixtures exercised overlap protection, priority changes, pausing, stopping mid-form, recovery from simulated quota exhaustion, revised criteria, a second sprint, rejection, stale snapshots, failed integration checks and resumption without replaying completed tasks. The portable legacy demo also passed its three-worker, routing, conflict and code-grading checks.
+
+**Scope.** New runtime modules in both templates are `agile.mjs`, `agile-state.mjs`, `decisions.mjs`, `increment.mjs`, `native.mjs` and `sprint.mjs` under scripts. Existing `swarm.mjs`, `runner.mjs`, `worktree.mjs` and `quota.mjs` connect them to the established launcher. The portable `Enter-Swarm.ps1` no longer requires a separate optional CLI. No model configuration, global settings or existing generated projects were changed. See the source tests named `agile-*.test.mjs`, `increment.test.mjs` and `native.test.mjs`.
+
+## Key rotation and bug review on December 17, 2026
+
+Reviewed the active starter, project initializer, worker execution, routing, recovery, Git integration and benchmark fixtures. The starter and portable template matched before the review. Archived builds and prior exercise projects were excluded. The original deterministic demo passed before changes.
+
+- Fixed false quota detection from response header names and successful stderr, missing OpenCode error fields, invalid or inaccurate retry dates, and loss of model selection during recovery.
+- Fixed the missing-drive initialization loop, staged delete and rename failures, worktree changes between review and merge, and merges from bases outside main. Disposable exercises now copy only the required runtime and profiles. The offline demo isolates its key store and quota configuration.
+- Hardened executable lookup and review reference validation. Codex records a pending worker marker and checks quota through the signed-in CLI.
+- Added Windows user-scoped encrypted key storage, key-first routing, per-key failure state, reset handling, and live or read-only quota monitoring. The existing role order, project confirmations, Plus permission gate, edit checks and explicit handoffs remain in place.
+
+All 18 tests passed with `node --test tests/*.test.mjs` in the starter source folder. They include a fake executable with three synthetic credentials, real Windows encryption, two model routes, redaction, isolated profiles, timed recovery, concurrent quota signals, reset and removal, the Codex protocol, simulated rolling and weekly limits, and Git regressions. A timer check produced two readings one minute apart with the simulated offline meter correctly returning unknown. The PowerShell prompt was also checked with synthetic secure input.
+
+Provider tests used local stubs. No live provider balances, terms, access or current free model availability were verified by these tests.
+
 ## Hardening run on December 15, 2026
 
 The first two bullets below describe the historical version. Google/Gemini and Antigravity routing (`agy.exe` and OpenCode `google/*`) are now supported without dispatch blocks.

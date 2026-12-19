@@ -3,9 +3,12 @@ import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { lookup } from 'node:dns/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { manageKey, readVault } from './keys.mjs';
+import { quotaReport, refreshMeters, routeAvailability } from './quota.mjs';
 import { binary, command, git, isFile } from './process.mjs';
 import { classify, confirm, eligibleRoutes, isConfirmed, routes } from './routes.mjs';
-import { antigravity, attemptTask, codex, pool, sharedCooldowns, verifyBase } from './runner.mjs';
+import { antigravity, attemptTask, codex, pool, probeKeys, sharedCooldowns, verifyBase } from './runner.mjs';
 import { assertProjectCheckout, clean, commit, googleHandoff, initialize, inside, integrate, lock, packet, pendingWorker, projectRoot, separate, tasks, validateDiff, worktree } from './worktree.mjs';
 
 const template = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -35,7 +38,7 @@ export async function check(root) {
   if (hasPackage && !isFile(npmCli)) {
     throw new Error('The Node installation needs npm to run this project test script.');
   }
-  const testArgs = hasPackage ? [npmCli,'run','test'] : ['--test'];
+  const testArgs = hasPackage ? [npmCli,'run','test'] : ['--test','--test-reporter=tap'];
   const result = await command(process.execPath,testArgs,root);
   const lines = result.stdout.split(/\r?\n/);
   const totals = lines.filter(line => /^# (tests|pass|fail|skipped|duration_ms)\s+[\d.]+$/.test(line));
@@ -97,14 +100,15 @@ async function health(root) {
 
 const psQuote = value => "'" + value.replaceAll("'","''") + "'";
 const taskFileArg = file => file ? ' --tasks ' + psQuote(file) : '';
+const modelArg = exact => exact ? ' --model ' + psQuote(exact) : '';
 
-function showResult(task,result,wt,file,{temporary = false, allowPlus = false} = {}) {
+function showResult(task,result,wt,file,{temporary = false, allowPlus = false, exact} = {}) {
   for (const outcome of result.outcomes || []) summary(outcome);
   if (result.error) console.log(task.id + ': ' + result.error);
   if (result.final) present(result.final);
   else if (wt) {
     const recovery = temporary ? undefined : '.\\Swarm.ps1 recover --id ' + task.id +
-      (allowPlus ? ' --use-chatgpt-quota' : '') + taskFileArg(file);
+      (allowPlus ? ' --use-chatgpt-quota' : '') + modelArg(exact) + taskFileArg(file);
     summary({task:task.id,worktree:wt.path,status:result.status ?? 'error',
       retryAfter:result.pausedUntil ? new Date(result.pausedUntil).toISOString() : undefined,recovery});
     console.log(temporary ? 'Inspect the reported worktree before retrying the original command.' :
@@ -113,9 +117,39 @@ function showResult(task,result,wt,file,{temporary = false, allowPlus = false} =
   return Boolean(result.final);
 }
 
+async function keysCommand() {
+  const [verb = 'list'] = args;
+  if (['add','remove','reset'].includes(verb)) return manageKey(args);
+  if (verb === 'list') return summary(quotaReport());
+  if (!['check','watch'].includes(verb)) throw new Error('Use keys add, remove, reset, list, check or watch.');
+  const minutes = Number(selected('--interval-minutes') ?? 15);
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) throw new Error('Use a check interval from 1 to 1440 minutes.');
+  const model = selected('--probe');
+  do {
+    if (model) {
+      const root = projectRoot();
+      assertProjectCheckout(root);
+      const config = routes(root);
+      const route = Object.values(config.routes).flat().find(item=>item.model === model && isConfirmed(root,item));
+      if (!route || route.entitlement === 'chatgpt') throw new Error('Select an exact confirmed API model for --probe.');
+      await refreshMeters({go:model.startsWith('opencode-go/'),chatgpt:has('--chatgpt'),force:true});
+      await probeKeys(root,config,route);
+    } else await refreshMeters({chatgpt:has('--chatgpt'),force:true});
+    summary(quotaReport());
+    if (verb !== 'watch') return;
+    await sleep(minutes*60000);
+  } while (true);
+}
+
 async function main() {
+  if (action === 'agile' && (!args.length || args[0]==='help')) {
+    return (await import('./agile.mjs')).agile(undefined,args);
+  }
+  if (action === 'keys') return keysCommand();
   if (action === 'help') {
-    console.log('Commands: health, connect, confirm, revoke, probe, run, recover, plan, review, prepare, handoff, codex, antigravity, gemini, commit, integrate, test, usage, benchmark, demo, prepare-exercise');
+    console.log('Commands: agile, keys, health, connect, confirm, revoke, probe, run, recover, plan, review, prepare, handoff, codex, antigravity, gemini, commit, integrate, test, usage, benchmark, demo, prepare-exercise');
+    console.log('keys add <opencode|opencode-go|mistral|openai> <label> --no-overage [--window-minutes 300] | remove/reset <service> <label> | list');
+    console.log('keys check/watch [--chatgpt] [--interval-minutes 15] [--probe <confirmed-api-model> (uses live quota)]');
     return;
   }
   if (action === 'init') {
@@ -134,6 +168,7 @@ async function main() {
   }
   const root = projectRoot();
   assertProjectCheckout(root);
+  if (action === 'agile') return (await import('./agile.mjs')).agile(root,args);
   if (action === 'health') return health(root);
   if (action === 'connect') {
     if (!['openai','opencode','mistral','google'].includes(args[0])) throw new Error('Use openai, opencode, mistral, or google.');
@@ -183,7 +218,7 @@ async function main() {
       if (!one) throw new Error('Supply a task ID.');
       const wt = worktree(root,one);
       if (pendingWorker(wt)) {
-        summary({task:one.id,worktree:wt.path,status:'exit-unverified',next:'Confirm the worker has exited and restore its config backup before continuing. See README.md.'});
+        summary({task:one.id,worktree:wt.path,status:'exit-unverified',next:'Verify the worker has stopped. Restore the OpenCode backup or clear the Codex pending marker. See the Swarm user manual.'});
         process.exitCode = 1;
         return;
       }
@@ -209,11 +244,14 @@ async function main() {
           '.\\Swarm.ps1 handoff ' + one.id;
         return summary({...base,status:'ready-for-handoff',next:next + taskFileArg(file)});
       }
-      const options = eligibleRoutes(root,one,config,{allowPlus});
-      const retryAt = Math.min(...options.map(route => cooldowns[route.model.split('/')[0]] ?? 0));
-      summary({...base,status:retryAt > Date.now() && Number.isFinite(retryAt) ? 'cooldown' : options.length ? 'ready-to-retry' : 'no-confirmed-route',
+      const exact = selected('--model');
+      const options = eligibleRoutes(root,one,config,{allowPlus,exact});
+      const vault = readVault();
+      const retryAt = Math.min(...options.flatMap(route=>routeAvailability(route,config,cooldowns,vault).map(row=>row.until)));
+      summary({...base,status:!options.length ? 'no-confirmed-route' : !Number.isFinite(retryAt) ? 'no-usable-key' :
+          retryAt > Date.now() ? 'cooldown' : 'ready-to-retry',
         retryAfter:Number.isFinite(retryAt) && retryAt > Date.now() ? new Date(retryAt).toISOString() : undefined,
-        next:'.\\Swarm.ps1 run --id ' + one.id + ' --workers 1' + (allowPlus ? ' --use-chatgpt-quota' : '') + taskFileArg(file)});
+        next:'.\\Swarm.ps1 run --id ' + one.id + ' --workers 1' + (allowPlus ? ' --use-chatgpt-quota' : '') + modelArg(exact) + taskFileArg(file)});
       return;
     }
     if (action === 'codex') {
@@ -221,6 +259,7 @@ async function main() {
       const wt = worktree(root,one,true);
       const result = await codex(root,one,wt);
       if (result.final) present(result.final);
+      if (result.pausedUntil) summary({retryAfter:new Date(result.pausedUntil).toISOString()});
       console.log(result.status);
       process.exitCode = result.status === 'ok' ? 0 : 1;
       return;
@@ -277,7 +316,7 @@ async function main() {
           }
         }
         const wt = worktree(root,task,true);
-        const result = await attemptTask(root,task,wt,config,{exact,probe:action==='probe',allowPlus:action==='probe' && allowPlus});
+        const result = await attemptTask(root,task,wt,config,{exact,probe:action==='probe',allowPlus});
         process.exitCode = showResult(task,result,wt,undefined,{temporary:true}) ? 0 : 1;
         return;
       }
@@ -290,15 +329,17 @@ async function main() {
     separate(entries);
     const ready = entries.map(task => ({task,wt:worktree(root,task,true)}));
     const cooldowns = sharedCooldowns(root);
+    // A mixed wave historically applies --model to explicit handoffs only.
+    const exact = entries.some(task=>googleHandoff(task.next)) ? undefined : selected('--model');
     const results = await pool(ready,Number(workers),async ({task,wt}) => {
       if (googleHandoff(task.next)) {
         const res = await antigravity(root,task,wt,{model:selected('--model'),timeout:config.timeoutSeconds*1000});
         return {final:res.final,status:res.status,outcomes:[{task:task.id,agent:task.agent,model:'antigravity',status:res.status}]};
       }
-      return attemptTask(root,task,wt,config,{cooldowns,allowPlus:has('--use-chatgpt-quota')});
+      return attemptTask(root,task,wt,config,{cooldowns,exact,allowPlus:has('--use-chatgpt-quota')});
     });
     process.exitCode = results.map((result,index) => showResult(entries[index],result,ready[index].wt,file,
-      {allowPlus:has('--use-chatgpt-quota')})).every(Boolean) ? 0 : 1;
+      {exact,allowPlus:has('--use-chatgpt-quota')})).every(Boolean) ? 0 : 1;
   } finally { unlock(); }
 }
 

@@ -4,6 +4,8 @@ Swarm helps you divide a coding project into tasks that can run in separate Git 
 
 ## Try Swarm offline first
 
+For an iterative project with in-turn questions and owner-approved commits, see [Agile in the Swarm terminal](AGILE.md). Run `.\Swarm.ps1 agile help` to see commands. The rest of this manual also covers ordinary waves.
+
 Use the [portable kit](START%20HERE.md) for bundled tools. Open PowerShell in your extracted Swarm folder, run `.\Start-Swarm.cmd`, then use the terminal it opens.
 
 ```powershell
@@ -67,6 +69,46 @@ The portable kit provides the tools. Use the Swarm terminal so PowerShell can fi
 
 The probe sends a small live request. You can run it with either of the other confirmed IDs. A Sol probe uses the ChatGPT allowance. If your project configures that model only as a fallback, add `--use-chatgpt-quota` to the probe. To clear a model's local confirmation, run `.\Swarm.ps1 revoke 'provider/model'` with its exact ID.
 
+## Store API keys and monitor limits
+
+Swarm keeps one ordered key list per supported service for your Windows user. From a trusted Swarm project or template, give each key a **public label**. Verify access and overage settings on each account first. The flag records that decision and cannot change provider billing. Enter the key only at the hidden prompt.
+
+```powershell
+.\Swarm.ps1 keys add opencode primary --no-overage
+.\Swarm.ps1 keys add opencode backup --no-overage --window-minutes 300
+.\Swarm.ps1 keys list
+```
+
+The key file lives at `%LOCALAPPDATA%\HackathonSwarm\keys\vault.json`. [Windows DPAPI](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/convertfrom-securestring?view=powershell-5.1) encrypts each key for your account on this PC. Labels, fingerprints and quota state are local metadata. Swarm passes only the selected stored key to the worker through its environment. Other software running as you can still access your account's secrets. Use trusted launchers, projects and executables. Never put keys in labels, task files, Git, command arguments or logs. Automation can pipe one key from a trusted secret source to `keys add ... --stdin --no-overage`.
+
+| Service name | Managed routes |
+| --- | --- |
+| `opencode` | Existing `opencode/*` routes with `confirmed-free`, including the two bundled worker models. |
+| `mistral` | Configured `mistral/*` routes with `confirmed-free`. Verify the specific key and model qualify. |
+| `opencode-go` | Optional `opencode-go/*` routes with the `api-key` entitlement. Go has its own key list. |
+| `openai` | Optional `openai/gpt-*` routes with the `api-key` entitlement. A `chatgpt` route always keeps its existing sign-in and permission rules. |
+
+Add optional routes only after verifying the exact model, plan, and absence of overage. Commit changes to `routes.json` and confirm each exact route in the project. A single model ID must have one entitlement across roles. Key registration alone never confirms a route. OAuth-only tools and standalone staging utilities keep their separate authentication.
+
+Stored keys use the built-in provider in an isolated OpenCode profile. Swarm refuses project overrides for that provider and additional `opencode.jsonc` or `.opencode/opencode.json[c]` files during keyed runs. If you need custom provider settings, keep that service on its existing login.
+
+**Rotation.** Swarm tries eligible keys in insertion order on the same model before the next confirmed route. Quota pauses apply to that key across projects and models for its service. Keys on one account may share a limit. Running requests can finish. A failed worker must stop without observed edits, local changes or a changed HEAD before any automatic retry. Explicit model selection stays on that model. If no keys exist, the original login remains available for `confirmed-free` routes. An `api-key` route always requires a stored key.
+
+**Timing.** Swarm honors provider retry and reset signals with the configured minimum cooldown. Without a signal, a quota error pauses a stored key or managed ChatGPT login for an estimated five hours from the error. Set `--window-minutes` when adding a key for a different estimate. A fresh meter reading or a successful probe can end an estimate early after the minimum delay. A known provider deadline still applies. Keys become eligible in their original order on the next dispatch. An eligibility label alone does not verify remaining usage.
+
+```powershell
+.\Swarm.ps1 keys check --chatgpt
+.\Swarm.ps1 keys watch --chatgpt --interval-minutes 15
+```
+
+`list` is local. `check` reads the [OpenCode Go usage meters](https://opencode.ai/docs/console/go/#usage) for stored Go keys. `--chatgpt` also reads [Codex rate limits](https://developers.openai.com/codex/app-server/) for the signed-in Codex account. These checks send no model prompts. `watch` repeats until Ctrl+C in that terminal, every 15 minutes by default. An unavailable meter shows `unknown`. If several windows are exhausted, Swarm waits for the last applicable reset.
+
+Go dispatch and explicit Codex runs refresh their meters automatically with a five-minute cache. If OpenCode and Codex use the **same ChatGPT account and allowance**, set `"sharedCodexQuota": true` at the top level of `routes.json` to apply Codex readings to managed ChatGPT routes as well. The default keeps the two logins independent.
+
+**Optional live checks cost quota.** For a service without a usage meter, run `.\Swarm.ps1 keys watch --probe 'opencode/deepseek-v4.1-flash-free' --interval-minutes 30` from a project where that exact API model is confirmed. Replace the model as needed. Each cycle sends a short tool-denied request per stored key for that service, skipping disabled keys and enforced wait periods. Use `keys check --probe '<model>'` for one cycle. Probes report whether a request worked, without estimating a balance. See `.\Swarm.ps1 usage` for attempts.
+
+**Maintenance.** Auth or billing errors suspend the affected key. After fixing access or verifying a reset, use `.\Swarm.ps1 keys reset opencode backup` to clear its saved status. Use `.\Swarm.ps1 keys remove opencode backup` to delete the local entry. Revoke compromised credentials at the provider. If a crash leaves `vault.lock`, verify that its process has exited before clearing it. A `.swarm\codex.pending` marker in a worktree likewise requires confirming the Codex worker has stopped before removal.
+
 ## Plan, launch, and integrate a wave
 
 1. Plan in OpenCode using the prompt above. If you prefer the PowerShell planner, save a brief in `TASKS.md`, then run `.\Swarm.ps1 plan` from a clean checkout with a confirmed coordinator route. Use `--brief 'path/to/brief.md'` for a different in-project brief.
@@ -124,7 +166,7 @@ Use `owned: []` for a research, coordination, or review task. Give implementatio
 
 | Situation | What to do |
 | --- | --- |
-| Rate limit or HTTP 429 | From `main`, run `.\Swarm.ps1 recover --id api` and use the displayed retry time. Include the same `--tasks` and `--use-chatgpt-quota` flags you used for that run. The default managed cooldown is at least 90 seconds and uses a longer `Retry-After` value when the runner receives one. DeepSeek and Big Pickle share the OpenCode provider cooldown. |
+| Rate limit or HTTP 429 | From `main`, run `.\Swarm.ps1 recover --id api` with the original task file and quota flags. Use the earliest displayed retry time. DeepSeek and Big Pickle share each OpenCode key's cooldown. Without stored keys they share the project provider cooldown. |
 | Worker left edits | Inspect and test the existing worktree. Complete the task there if needed, then use `commit` and `integrate`. Automatic fallback requires a distinct confirmed provider and a clean worktree still at its original commit with no observed edits. The previous worker must have stopped or failed to start. |
 | Worker timed out | The default worker timeout is 240 seconds. Inspect the worktree before retrying. For a task in your task file, use `recover`. For `plan`, `review`, or `probe`, use the worktree path shown in the output. If OpenCode's exit is unverified, confirm it stopped, restore `.swarm\opencode.original.json` over the worktree's `opencode.json`, then remove the backup once the restore is verified. |
 | Scope violation or merge conflict | Inspect `git status` and the changed paths. Correct out-of-scope changes in the task worktree, or resolve a merge conflict in `main`. Integration can continue after the current state is resolved. |
@@ -149,4 +191,4 @@ Use `owned: []` for a research, coordination, or review task. Give implementatio
 
 ## Existing projects
 
-Each initialized project contains its own copy of the launcher and configuration. Updates to the starter or portable kit apply to newly initialized projects. An existing project can adopt the updated files from `template\scripts` and `template\bench\benchmark.mjs` through its normal Git review workflow. Keep its project-specific task packets, routing, and worktrees, and commit the update before creating new worktrees.
+Each initialized project contains its own copy of the launcher and configuration. Updates to the starter or portable kit apply to newly initialized projects. An existing project can adopt `template\Swarm.ps1`, all files in `template\scripts` and `template\bench\benchmark.mjs` through its normal Git review workflow. Keep project-specific task packets, routing and worktrees. Commit the update before creating new worktrees.

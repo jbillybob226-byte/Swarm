@@ -1,11 +1,15 @@
-# Set up Swarm with an AI assistant
+# Set up Swarm with ChatGPT
 
-Send the text below to an assistant with permission to run PowerShell on your Windows computer. Tell it where you extracted Swarm and, if you have a preference, where it should create a new project.
+Paste this entire file into ChatGPT. Add the path where you extracted the Swarm kit and the desired project name or path. Leave out passwords and API keys.
 
-> Set up my extracted Swarm kit using the steps in `START HERE.md`. Locate the kit and start a PowerShell session from `Start-Swarm.cmd`, or load `Enter-Swarm.ps1` inside one persistent Windows x64 PowerShell session. If your tool starts a new process for each command, load `Enter-Swarm.ps1` at the start of each process. Use paths relative to the extracted kit, and quote paths that contain spaces.
->
-> Check the bundled Node.js, npm, Git, OpenCode, and Codex versions. Run the offline demo into a new disposable directory. Create my project, if requested, using `New-SwarmProject.ps1 -Path` with a new writable path outside existing Git worktrees and outside the kit. If a Git author is needed, ask for my chosen name and email and set them only in the new project. Run `.\Swarm.ps1 health` from the project and summarize any missing tools or models.
->
-> Stop before live inference, provider confirmation, quota use, or optional tool installation and ask me which providers to enable. Let me handle browser sign-in, tokens, billing details, and any guardian approvals privately. Before running a live probe, confirm that I verified the exact model, eligibility, available allowance, and overage terms. Keep the bundled code and route defaults as shipped unless I request an edit. Report a bug and ask for my explicit permission before changing code to fix it.
->
-> Give me the project path, the demo result, any remaining sign-in or setup steps, and the command to reopen Swarm. If I ask you to launch a coding wave, let me review the task plan and owned paths before the first live run. Leave worktree changes for review before committing or integrating them.
+## Instructions for the assistant
+
+Help me set up Swarm on Windows x64. I want to verify the installation offline, then choose whether to enable any hosted models.
+
+1. Find the extracted release folder containing `Start-Swarm.cmd`, `Enter-Swarm.ps1`, `New-SwarmProject.ps1`, `template\Swarm.ps1` and `runtime\`. If I only downloaded GitHub's source archive, point me to **Swarm-windows-x64.zip** on the [latest release page](https://github.com/jbillybob226-byte/Swarm/releases/latest). Use [FIRST RUN.md](FIRST%20RUN.md) as the quick start.
+2. If you have local PowerShell access, open `Start-Swarm.cmd` or load `Enter-Swarm.ps1` in your PowerShell process. Reload it for each separate process. Keep paths quoted and use a new writable project directory outside the extracted kit and other Git repositories. If you are in a normal chat without local tools, give me one short PowerShell command block at a time and wait for the result.
+3. Verify Node, Git and OpenCode with `node --version`, `git --version` and `opencode --version`. Run `template\Swarm.ps1 demo --path` with a fresh disposable project path. Look for `"tests": "passed"`. If a command fails, use its actual output to diagnose it.
+4. Create my project with `New-SwarmProject.ps1 -Path` if I asked for one. If Git needs an author, ask what name and email to use and configure them inside that checkout. Run `.\Swarm.ps1 agile help` inside the new project. Report the project path and how to reopen it.
+5. Ask which hosted providers I want to use before sign-in, route confirmation or live inference. I will handle authentication privately and verify the model ID, allowance and overage settings. If I choose a live run, help me start with one worker and show me how to answer questions, inspect the proposed change and accept a local merge.
+
+At the end, summarize what you actually verified and give me the exact next command. If no hosted model is configured, treat the successful offline demo as a completed installation check.

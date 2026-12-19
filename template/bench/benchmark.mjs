@@ -55,14 +55,17 @@ export function prepareExercise(template, destination) {
   return root;
 }
 
-function fixtureRoutes(root,route,secondary) {
+function fixtureRoutes(root,route,secondary,{offline = false} = {}) {
   const config = routes(root);
+  if (offline) Object.assign(config,{sharedCodexQuota:false,maxConcurrent:3,cooldownSeconds:90});
   const models = secondary ? [route,secondary] : [route];
   for (const role of Object.keys(config.routes)) config.routes[role] = models;
   for (const model of models) confirm(root,model,true);
   write(root,'routes.json',JSON.stringify(config,null,2) + '\n');
   git(root,['add','routes.json']);
-  git(root,['commit','-m','Set exercise routes']);
+  if (git(root,['diff','--cached','--name-only','--','routes.json']).trim()) {
+    git(root,['commit','-m','Set exercise routes']);
+  }
   return config;
 }
 
@@ -310,9 +313,20 @@ async function verifyDispatchAndCooldown(root, primary) {
 
 export async function exercise(template,destination) {
   const root = setup(template,destination);
+  // Isolate the whole demo, including its child CLI invocations, from real credentials.
+  const previous = process.env.SWARM_KEYS_DIR;
+  process.env.SWARM_KEYS_DIR = join(root,'.swarm','mock-keys');
+  try { await exerciseOffline(root); }
+  finally {
+    if (previous === undefined) delete process.env.SWARM_KEYS_DIR;
+    else process.env.SWARM_KEYS_DIR = previous;
+  }
+}
+
+async function exerciseOffline(root) {
   const primary = {model:'opencode/big-pickle',entitlement:'confirmed-free'};
   const secondary = {model:'mistral/simulated-free',entitlement:'confirmed-free'};
-  const config = fixtureRoutes(root,primary,secondary);
+  const config = fixtureRoutes(root,primary,secondary,{offline:true});
   const cooldowns = sharedCooldowns(root);
   const outcomes = [];
   let active = 0, peak = 0, quotaInjected = false;

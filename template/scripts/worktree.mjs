@@ -1,21 +1,42 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { git } from './process.mjs';
 import { readJson, readOnly, roles } from './routes.mjs';
+
+// The demo and benchmark also run from initialized projects. Keep user code,
+// local credentials and unrelated tests out of those disposable repositories.
+const fixtureFiles = new Set([
+  '.gitattributes','.gitignore','AGENTS.md','Swarm.ps1','opencode.json','routes.json',
+  '.opencode','.opencode/agents',...roles.map(role => '.opencode/agents/' + role + '.md'),
+  'bench','bench/benchmark.mjs','scripts','scripts/process.mjs','scripts/routes.mjs',
+  'scripts/runner.mjs','scripts/swarm.mjs','scripts/worktree.mjs','scripts/keys.mjs',
+  'scripts/quota.mjs','scripts/protect.ps1','scripts/codex-limits.mjs',
+  'scripts/agile-state.mjs','scripts/increment.mjs','scripts/native.mjs','scripts/agile.mjs','scripts/decisions.mjs','scripts/sprint.mjs'
+]);
+const credential = /^(?:.*\.env(?:\..*)?|secrets|credentials\.json|auth\.json|\.npmrc|.*\.(?:pem|pfx|p12|key|jks|keystore))$/i;
 
 export function initialize(template, target, fixture = false) {
   const requested = resolve(target);
   if (existsSync(requested)) throw new Error('Choose a new project directory.');
   let parent = dirname(requested);
-  while (!existsSync(parent)) parent = dirname(parent);
+  while (!existsSync(parent)) {
+    if (parent === dirname(parent)) throw new Error('The project drive or share is unavailable.');
+    parent = dirname(parent);
+  }
   // Windows may supply an 8.3 path (for example, in TEMP) while Git reports long names.
   const root = resolve(realpathSync.native(parent),relative(parent,requested));
   if (inside(realpathSync.native(template),root)) throw new Error('Create the project outside the template directory.');
   if (git(parent,['rev-parse','--is-inside-work-tree'],{accept:[0,128]}).trim() === 'true') {
     throw new Error('Choose a path outside existing Git worktrees.');
   }
-  cpSync(template,root,{recursive:true,errorOnExist:true,force:false,filter: source =>
-    !['.git','.swarm','node_modules'].includes(basename(source))});
+  cpSync(template,root,{recursive:true,errorOnExist:true,force:false,filter: source => {
+    const path = relative(template,source);
+    if (!path) return true;
+    if (fixture) return fixtureFiles.has(path.split(sep).join('/')) && !lstatSync(source).isSymbolicLink();
+    const name = basename(source).toLowerCase();
+    return !['.git','.swarm','node_modules'].includes(name) && (name === '.env.example' || !credential.test(name));
+  }});
+  if (fixture) writeFileSync(join(root,'TASKS.md'),'Plan the tasks in tasks.json against ARCHITECTURE.md.\n');
   git(root,['init','-b','main']);
   if (fixture) {
     git(root,['config','user.name','Swarm Validation']);
@@ -32,7 +53,8 @@ export function initialize(template, target, fixture = false) {
   return root;
 }
 
-const reserved = /^(?:\.git(?:ignore|attributes|modules)?|\.swarm|\.opencode|\.claude|\.env(?:\..*)?|.*\.env(?:\..*)?|secrets|credentials\.json|auth\.json|\.npmrc|.*\.(?:pem|pfx|p12|key|jks|keystore)|opencode\.jsonc?|AGENTS\.md|TASKS\.md|ARCHITECTURE\.md|tasks\.json|routes\.json|Swarm\.ps1|scripts|bench)$/i;
+const reserved = /^(?:\.git(?:ignore|attributes|modules)?|\.swarm|\.opencode|\.claude|opencode\.jsonc?|AGENTS\.md|TASKS\.md|ARCHITECTURE\.md|tasks\.json|routes\.json|Swarm\.ps1|scripts|bench)$/i;
+const deviceName = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]) *(?:\.|$)/i;
 const pathPart = /^[a-zA-Z0-9._@ -]+$/;
 const idPattern = /^[a-z][a-z0-9-]{0,39}$/;
 export const googleHandoff = next => typeof next === 'string' && /^(?:gemini|antigravity)$/i.test(next);
@@ -45,7 +67,7 @@ export function inside(root, path) {
 function managedPath(path) {
   if (typeof path !== 'string' || isAbsolute(path) || path.length > 180) return false;
   return path.split('/').every(part => part && part !== '.' && part !== '..' &&
-    pathPart.test(part) && !reserved.test(part) && !/[ .]$/.test(part));
+    pathPart.test(part) && !reserved.test(part) && !credential.test(part) && !deviceName.test(part) && !/[ .]$/.test(part));
 }
 
 export function tasks(root, file = 'tasks.json') {
@@ -53,11 +75,15 @@ export function tasks(root, file = 'tasks.json') {
   if (!inside(root,path) || (existsSync(path) && !inside(realpathSync.native(root),realpathSync.native(path)))) {
     throw new Error('Task file must be inside the project.');
   }
-  const entries = readJson(path).tasks;
+  return validateTasks(readJson(path)?.tasks);
+}
+
+export function validateTasks(entries) {
   if (!Array.isArray(entries) || entries.length === 0) throw new Error('Task list is empty.');
   const ids = new Set();
   for (const task of entries) {
-    if (typeof task?.id !== 'string' || !idPattern.test(task.id) || ids.has(task.id) || !roles.includes(task.agent) ||
+    if (typeof task?.id !== 'string' || !idPattern.test(task.id) || deviceName.test(task.id) || ids.has(task.id) || !roles.includes(task.agent) ||
+        (task.reviewBase !== undefined && (typeof task.reviewBase !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(task.reviewBase))) ||
         typeof task.prompt !== 'string' || !task.prompt.trim() || task.prompt.length > 8000 ||
         !Array.isArray(task.owned) || task.owned.length > 24 || !task.owned.every(managedPath) ||
         (readOnly.has(task.agent) ? task.owned.length !== 0 : task.owned.length === 0) ||
@@ -165,10 +191,15 @@ export function worktree(root, task, create = false) {
   return {branch,path,base:saved.base,head};
 }
 
+function statusEntries(path) {
+  return git(path,['status','--porcelain=v1','-z','--no-renames','--untracked-files=all','--ignore-submodules=none'])
+    .split('\0').filter(Boolean);
+}
+
 export function changed(path, base) {
   const committed = git(path,['diff','--name-only','-z','--no-renames',base,'HEAD','--']);
-  const local = git(path,['status','--porcelain=v1','-z','--no-renames','--untracked-files=all','--ignore-submodules=none']);
-  return [...new Set([...committed.split('\0'),...local.split('\0').map(entry => entry.slice(3))].filter(Boolean))];
+  const local = statusEntries(path).map(entry => entry.slice(3));
+  return [...new Set([...committed.split('\0'),...local].filter(Boolean))];
 }
 
 export function validateDiff(task, wt) {
@@ -192,10 +223,17 @@ export function validateDiff(task, wt) {
 export function commit(root, task) {
   const wt = worktree(root,task);
   assertWorkerStopped(wt);
-  const files = validateDiff(task,wt);
-  if (clean(wt.path)) throw new Error('No uncommitted changes for ' + task.id);
-  if (!files.length) throw new Error('No task changes to stage.');
-  git(wt.path,['--literal-pathspecs','add','-A','--',...files]);
+  const local = statusEntries(wt.path);
+  if (!local.length) throw new Error('No uncommitted changes for ' + task.id);
+  const files = new Set(validateDiff(task,wt));
+  // The second status column reports unstaged changes. Paths already deleted
+  // from the index (including rename sources) cannot be passed to git add.
+  const unstaged = local.filter(entry => entry[1] !== ' ').map(entry => entry.slice(3));
+  if (!unstaged.every(file => files.has(file))) throw new Error('Worktree changed during validation.');
+  if (unstaged.length) {
+    git(wt.path,['--literal-pathspecs','add','-A','--pathspec-from-file=-','--pathspec-file-nul'],
+      {input:unstaged.join('\0') + '\0'});
+  }
   validateDiff(task,wt);
   git(wt.path,['commit','-m','Implement ' + task.id]);
   return wt.head();
@@ -203,20 +241,26 @@ export function commit(root, task) {
 
 export async function integrate(root, entries, check) {
   assertProjectCheckout(root);
-  if (!clean(root)) throw new Error('Integration requires a clean main checkout.');
-  if (git(root,['branch','--show-current']).trim() !== 'main') throw new Error('Integrate from main.');
   const branches = entries.map(task => {
     if (readOnly.has(task.agent)) throw new Error('Read-only tasks have no implementation branch to merge.');
     const wt = worktree(root,task);
     assertWorkerStopped(wt);
     if (!clean(wt.path)) throw new Error('Commit and review ' + task.id + ' before integrating.');
-    if (wt.head() === wt.base) throw new Error('No committed changes for ' + task.id);
-    git(wt.path,['merge-base','--is-ancestor',wt.base,wt.head()]);
+    const tip = wt.head();
+    if (tip === wt.base) throw new Error('No committed changes for ' + task.id);
+    git(wt.path,['merge-base','--is-ancestor',wt.base,tip]);
     validateDiff(task,wt);
-    return wt;
+    return {...wt,tip};
   });
   for (const wt of branches) {
-    try { git(root,['merge','--no-ff','--no-edit',wt.branch]); }
+    if (!clean(root)) throw new Error('Integration requires a clean main checkout.');
+    if (git(root,['branch','--show-current']).trim() !== 'main') throw new Error('Integrate from main.');
+    if (git(root,['merge-base',wt.base,'HEAD'],{accept:[0,1]}).trim() !== wt.base) {
+      throw new Error('The base of ' + wt.branch + ' must be included in main before integration.');
+    }
+    assertWorkerStopped(wt);
+    if (wt.head() !== wt.tip || !clean(wt.path)) throw new Error(wt.branch + ' changed during integration. Review it again.');
+    try { git(root,['merge','--no-ff','-m','Merge ' + wt.branch,wt.tip]); }
     catch (error) {
       throw new Error(error.message + '\nIntegration stopped. Inspect git status. Resolve and commit the conflict, or inspect and run git merge --abort yourself.');
     }
@@ -226,11 +270,11 @@ export async function integrate(root, entries, check) {
 }
 
 export function pendingWorker(wt) {
-  return existsSync(join(wt.path,'.swarm','opencode.original.json'));
+  return existsSync(join(wt.path,'.swarm','opencode.original.json')) || existsSync(join(wt.path,'.swarm','codex.pending'));
 }
 
 function assertWorkerStopped(wt) {
-  if (pendingWorker(wt)) throw new Error('Confirm the worker has exited and restore its config backup before continuing.');
+  if (pendingWorker(wt)) throw new Error('Confirm the worker has exited and restore the OpenCode backup or clear the Codex pending marker.');
 }
 
 export function packet(root, task, wt, {managedOpenCode = false} = {}) {
