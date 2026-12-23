@@ -127,6 +127,22 @@ test('rejection preserves an uncommitted draft and each requested revision is te
   assert.ok(clean(root));
 });
 
+test('an accepted final increment completes even when it used the last dispatch',async t=>{
+  const {root,state}=project(t);
+  const log=[];
+  const sprint=launch(root,state,async (_,row,wt)=>{
+    writeFileSync(join(wt.path,row.owned[0]),'final draft');
+    return {final:'Ready.'};
+  });
+  const write=sprint.write;
+  sprint.write=value=>{log.push(value);write(value);};
+  sprint.budget=1;
+  assert.equal(await sprint.run(),true,log.join('\n'));
+  assert.equal(sprint.budget,0);
+  assert.equal(item(loadState(root),'api').status,'done');
+  assert.ok(log.every(line=>!line.includes('budget reached')));
+});
+
 test('an edit between testing and approval invalidates the acceptance and blocks replay',async t=>{
   const {root,state} = project(t);
   const base = head(root);

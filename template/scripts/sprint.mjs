@@ -423,15 +423,27 @@ export class Sprint {
     this.write('Coordinator ready. '+commands);
     try {
       if (!await this.recover()) return false;
-      while (this.budget>0) {
+      for (;;) {
         await this.ready();
         if (!state.sprint) {
-          if (state.discovery.length) {this.budget--; await this.discover();}
+          if (state.discovery.length && this.budget>0) {this.budget--; await this.discover();}
           startSprint(state);
           this.save();
-          if (!state.sprint) return true;
+          if (!state.sprint) {
+            if (!state.discovery.length) return true;
+            this.write('Dispatch budget reached. Review progress before resuming.');
+            return false;
+          }
         }
-        if (!await this.approveSprint() || !await this.wave()) return false;
+        if (!this.budget && !state.sprint.ids.every(id=>done(item(state,id)))) {
+          this.write('Dispatch budget reached. Review progress before resuming.');
+          return false;
+        }
+        if (!await this.approveSprint()) return false;
+        if (!await this.wave()) {
+          if (!this.budget) this.write('Dispatch budget reached. Review progress before resuming.');
+          return false;
+        }
         const sprint=state.sprint;
         const review=sprint.ids.map(id=>item(state,id)).map(t=>t.id+' • '+t.summary?.slice(0,220)+' • '+t.checks.at(-1)?.summary).join('\n');
         this.write('Sprint '+sprint.number+' complete\n'+review);
@@ -446,8 +458,6 @@ export class Sprint {
         this.save();
         if (next==='finish') return true;
       }
-      this.write('Dispatch budget reached. Review progress before resuming.');
-      return false;
     } catch (error) {
       if (!this.stopper.signal.aborted) throw error;
       return false;
